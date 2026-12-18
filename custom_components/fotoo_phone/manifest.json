@@ -1,0 +1,16 @@
+{
+  "domain": "fotoo_phone",
+  "name": "Phone Geopense receiver",
+  "version": "0.2.0",
+  "documentation": "https://github.com/cleverk2000-code/Phone-geopence",
+  "dependencies": [
+    "http"
+  ],
+  "requirements": [],
+  "codeowners": [
+    "@cleverk2000-code"
+  ],
+  "iot_class": "local_push",
+  "integration_type": "service",
+  "issue_tracker": "https://github.com/cleverk2000-code/Phone-geopence/issues"
+}

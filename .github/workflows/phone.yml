@@ -1,0 +1,143 @@
+name: Build and test Phone Geopense
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish APK with existing signing identity (requires secrets)'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Run HA integration and backup tests
+        run: |
+          python -m pip install aiohttp==3.12.15
+          python -m compileall -q custom_components/fotoo_phone
+          python tests/test_fotoo_y700.py -v
+          (cd ha-app/fotoo_geopense && python -m unittest -v test_server test_snapshot)
+      - name: Verify Android sync policy
+        run: |
+          mkdir -p "$RUNNER_TEMP/sync-policy"
+          javac --release 8 -encoding UTF-8 -d "$RUNNER_TEMP/sync-policy" app/SyncPolicy.java app/SyncPolicyTest.java
+          java -cp "$RUNNER_TEMP/sync-policy" local.fotoo.geopense.SyncPolicyTest
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile resources, Java, and aligned Android package
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          PLATFORM="$(find "$SDK/platforms" -name android.jar | sort -V | tail -1)"
+          BUILD="$(dirname "$(find "$SDK/build-tools" -name apksigner -type f | sort -V | tail -1)")"
+          P="$RUNNER_TEMP/phone"; mkdir -p "$P/classes" "$P/dex" "$P/generated" out
+          "$BUILD/aapt2" compile --dir app/res -o "$P/res.zip"
+          "$BUILD/aapt2" link -I "$PLATFORM" --manifest app/AndroidManifest.xml --java "$P/generated" -o "$P/unsigned.apk" "$P/res.zip"
+          javac --release 8 -cp "$PLATFORM" -d "$P/classes" app/Main.java app/SyncPolicy.java $(find "$P/generated" -name '*.java')
+          "$BUILD/d8" --min-api 30 --lib "$PLATFORM" --output "$P/dex" $(find "$P/classes" -name '*.class')
+          zip -q -j "$P/unsigned.apk" "$P/dex/classes.dex"
+          "$BUILD/zipalign" -p -f 4 "$P/unsigned.apk" out/Phone-Geopense-0.2.1-unsigned.apk
+          "$BUILD/zipalign" -c 4 out/Phone-Geopense-0.2.1-unsigned.apk
+          "$BUILD/aapt" dump badging out/Phone-Geopense-0.2.1-unsigned.apk | grep -E "^package: name='local.fotoo.geopense'|^application: .*icon="
+          "$BUILD/aapt2" dump resources out/Phone-Geopense-0.2.1-unsigned.apk | grep -E 'geopense_mark|mipmap/ic_launcher|GeopenseTheme'
+          (cd out && sha256sum *.apk > SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phone-geopense-unsigned
+          path: out/
+          retention-days: 7
+  launch:
+    needs: [apk]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: phone-geopense-unsigned
+          path: unsigned
+      - name: Test-only signing with disposable key
+        run: |
+          set -euo pipefail
+          (cd unsigned && sha256sum -c SHA256SUMS)
+          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          build="$(dirname "$(find "$sdk/build-tools" -name apksigner -type f | sort -V | tail -1)")"
+          keytool -genkeypair -keystore "$RUNNER_TEMP/test.p12" -storetype PKCS12 -storepass changeit -keypass changeit -alias test -keyalg RSA -keysize 2048 -validity 1 -dname CN=CI-Test
+          "$build/apksigner" sign --ks "$RUNNER_TEMP/test.p12" --ks-pass pass:changeit --out "$RUNNER_TEMP/geopense-test.apk" unsigned/Phone-Geopense-0.2.1-unsigned.apk
+          rm -f "$RUNNER_TEMP/test.p12"
+      - name: Allow Android acceleration on disposable runner
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-android-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Confirm Android UI and job scheduling
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 35
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          emulator-boot-timeout: 160
+          disable-animations: true
+          force-avd-creation: true
+          emulator-options: -no-window -no-snapshot -noaudio -no-boot-anim -gpu swiftshader_indirect -camera-back none
+          script: bash .github/scripts/geopense-smoke.sh "$RUNNER_TEMP/geopense-test.apk"
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    needs: [tests, apk, launch]
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: phone-geopense-unsigned
+          path: unsigned
+      - name: Verify original signing identity, sign, and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEYSTORE: ${{ secrets.PHONE_SIGNING_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.PHONE_SIGNING_PASSWORD }}
+          SIGNING_ALIAS: ${{ secrets.PHONE_SIGNING_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.PHONE_SIGNING_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$KEYSTORE" && test -n "$STORE_PASSWORD"
+          umask 077
+          ks="$RUNNER_TEMP/phone-signing.keystore"
+          trap 'rm -f "$ks"' EXIT
+          printf '%s' "$KEYSTORE" | base64 --decode > "$ks"
+          unset KEYSTORE
+          (cd unsigned && sha256sum -c SHA256SUMS)
+          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          build="$(dirname "$(find "$sdk/build-tools" -name apksigner -type f | sort -V | tail -1)")"
+          args=(--ks "$ks" --ks-pass env:STORE_PASSWORD)
+          if [ -n "$SIGNING_ALIAS" ]; then args+=(--ks-key-alias "$SIGNING_ALIAS"); fi
+          if [ -n "$KEY_PASSWORD" ]; then args+=(--key-pass env:KEY_PASSWORD); fi
+          name=Phone-Geopense-0.2.1.apk
+          "$build/apksigner" sign "${args[@]}" --out "$name" unsigned/Phone-Geopense-0.2.1-unsigned.apk
+          "$build/apksigner" verify --print-certs "$name" > "$RUNNER_TEMP/cert"
+          grep -F ' certificate SHA-256 digest: 57f01f87df379fb63ca3a3265e6b832a4460e1d223c581aa6c26a3d6c19694ea' "$RUNNER_TEMP/cert"
+          "$build/aapt" dump badging "$name" | grep "package: name='local.fotoo.geopense' versionCode='3' versionName='0.2.1'"
+          sha256sum "$name" > "$name.sha256"
+          gh release create phone-v0.2.1 "$name" "$name.sha256" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Phone Geopense 0.2.1" --notes "Existing package and certificate; no changes to existing HA data and pairing."

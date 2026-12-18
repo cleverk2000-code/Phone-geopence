@@ -1,0 +1,10 @@
+<resources>
+ <style name="GeopenseTheme" parent="android:style/Theme.Material.NoActionBar">
+  <item name="android:fontFamily">sans</item>
+  <item name="android:windowBackground">#0B1920</item>
+  <item name="android:colorAccent">#70E1C9</item>
+  <item name="android:windowLightStatusBar">false</item>
+  <item name="android:windowLightNavigationBar">false</item>
+  <item name="android:windowActionModeOverlay">true</item>
+ </style>
+</resources>
